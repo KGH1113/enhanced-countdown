@@ -10,6 +10,7 @@ internal static class StartRewindPatch
   private static void Prefix(scrController __instance, int _currentSeqID)
   {
     ModCompositionRoot.Coordinator?.OnStartRewind(__instance, _currentSeqID);
+    ModCompositionRoot.SlowCountdown?.OnStartRewind(__instance, _currentSeqID);
   }
 }
 
@@ -23,6 +24,7 @@ internal static class InitialScrubPatch
     {
       forceDontStartMusicFourTilesBefore = true;
     }
+    ModCompositionRoot.SlowCountdown?.OnInitialScrub(floorNum);
   }
 }
 
@@ -33,6 +35,7 @@ internal static class MusicScheduledPatch
   private static void Postfix(scrController __instance)
   {
     ModCompositionRoot.Coordinator?.OnMusicScheduled(__instance);
+    ModCompositionRoot.SlowCountdown?.OnMusicScheduled(__instance);
   }
 }
 
@@ -43,6 +46,7 @@ internal static class PauseFrozenStartPatch
   private static void Prefix(scrController __instance)
   {
     ModCompositionRoot.Coordinator?.OnPauseRequested(__instance);
+    ModCompositionRoot.SlowCountdown?.OnPauseRequested(__instance);
   }
 }
 
@@ -53,5 +57,6 @@ internal static class EditorPlayModeExitPatch
   private static void Prefix()
   {
     ModCompositionRoot.Coordinator?.OnEditorPlayModeExited();
+    ModCompositionRoot.SlowCountdown?.OnEditorPlayModeExited();
   }
 }

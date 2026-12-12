@@ -14,6 +14,7 @@ internal sealed class RuntimeHost : MonoBehaviour
   private void LateUpdate()
   {
     ModCompositionRoot.Coordinator?.PumpFrozenVisuals();
+    ModCompositionRoot.SlowCountdown?.Pump();
   }
 
   private void OnDestroy()

@@ -67,6 +67,21 @@ stable releases. A failed verification leaves the release as a draft.
 
 There is no start prompt or forced judgment override. Automatic tiles are prepared before the frozen manual input.
 
+## Countdown modes
+
+The Unity Mod Manager GUI selects the countdown used for editor runs started from a middle tile. The choice is saved
+to `CountdownSettings.json` at the mod root and applies from the next playtest start.
+
+- **Enhanced** (default): the frozen start and metronome described above.
+- **Slow**: the game's own countdown and lead-in play slower. The native count-in tempo is multiplied by the power of
+  two that brings it into the configured BPM range (default 60–240); charts already in range keep the native
+  countdown. Planets, the countdown and level effects run at the slowed speed, and the song stays silent. On the last
+  tick ("Go") the run joins the chart's real timeline: the song starts at its exact chart position and fades in, and
+  first hit stays on the count-in grid (one slowed tick after "Go") and is judged on the real timeline with the
+  chart's own timing windows.
+
+Both modes fall back to the native countdown for autoplay, TUFReplay playback and OrbitRender rendering.
+
 ## License and contributions
 
 Enhanced Countdown is source-available proprietary software. Official unmodified releases may be used personally

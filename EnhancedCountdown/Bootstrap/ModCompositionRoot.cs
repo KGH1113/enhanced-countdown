@@ -1,4 +1,6 @@
 using EnhancedCountdown.Application.MidRun;
+using EnhancedCountdown.Application.Ports;
+using EnhancedCountdown.Application.SlowCountdown;
 using EnhancedCountdown.Infrastructure.Adofai;
 using EnhancedCountdown.Infrastructure.Unity;
 using UnityModManagerNet;
@@ -8,8 +10,9 @@ namespace EnhancedCountdown.Bootstrap;
 internal static class ModCompositionRoot
 {
   internal static MidRunCoordinator Coordinator { get; private set; }
+  internal static SlowCountdownCoordinator SlowCountdown { get; private set; }
 
-  internal static void Initialize(UnityModManager.ModEntry entry)
+  internal static void Initialize(UnityModManager.ModEntry entry, ICountdownPreferences preferences)
   {
     Shutdown();
     var logger = new ModLogger(entry);
@@ -22,6 +25,7 @@ internal static class ModCompositionRoot
     var runtimeRestorer = new FrozenRuntimeRestorer(audioTimeline, hitSounds, visuals, logger);
     Coordinator = new MidRunCoordinator(
       gameWorld,
+      preferences,
       audioTimeline,
       hitSounds,
       metronome,
@@ -30,12 +34,15 @@ internal static class ModCompositionRoot
       startPreparer,
       runtimeRestorer
     );
+    SlowCountdown = new SlowCountdownCoordinator(gameWorld, preferences, new AdofaiSlowCountdownRuntime(), logger);
   }
 
   internal static void Shutdown()
   {
     Coordinator?.Shutdown();
     Coordinator = null;
+    SlowCountdown?.Shutdown();
+    SlowCountdown = null;
     UnityMetronomeControlPanel.ReleaseCachedAssets();
     UnityMetronomeDisplay.ReleaseCachedAssets();
   }

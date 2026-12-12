@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Reflection;
 using HarmonyLib;
 
@@ -33,6 +34,24 @@ internal static class AdofaiRuntimeApi
     nameof(scrPlayer.Hit),
     new[] { typeof(bool) }
   );
+
+  // Private game methods used by Slow mode. Missing ones disable Slow mode instead of failing the mod load.
+  internal static readonly MethodInfo ConductorUpdateMethod = AccessTools.Method(
+    typeof(scrConductor),
+    "Update",
+    Type.EmptyTypes
+  );
+  internal static readonly MethodInfo CheckpointUpdateMethod = AccessTools.Method(
+    typeof(scrController),
+    "Checkpoint_Update",
+    Type.EmptyTypes
+  );
+
+  // The tweens a level effect drives; the game seeks exactly these when scrubbing effects to a song position.
+  private static readonly MethodInfo EffectTweensGetter = AccessTools.PropertyGetter(
+    typeof(ffxPlusBase),
+    "eventTweens"
+  );
   private static readonly FieldInfo PreviousFrameTickField = RequiredTickField("prevFrameTick");
   private static readonly FieldInfo CurrentFrameTickField = RequiredTickField("currFrameTick");
   private static readonly FieldInfo OffsetTickField = RequiredTickField("offsetTick");
@@ -53,6 +72,11 @@ internal static class AdofaiRuntimeApi
     MethodInfo method = PlayerHitMethod;
     object[] arguments = method.GetParameters().Length == 2 ? new object[] { null, isAuto } : new object[] { isAuto };
     return (bool)method.Invoke(player, arguments);
+  }
+
+  internal static IEnumerable GetEffectTweens(ffxPlusBase effect)
+  {
+    return EffectTweensGetter == null || effect == null ? null : EffectTweensGetter.Invoke(effect, null) as IEnumerable;
   }
 
   internal static double GetSecondsSinceInputTick(object inputTick)

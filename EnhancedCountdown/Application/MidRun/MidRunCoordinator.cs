@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using EnhancedCountdown.Application.Ports;
+using EnhancedCountdown.Domain.Countdown;
 using EnhancedCountdown.Domain.MidRun;
 
 namespace EnhancedCountdown.Application.MidRun;
@@ -12,6 +13,7 @@ internal sealed partial class MidRunCoordinator
   private const double WarmupFrameDurationTolerance = 0.25;
 
   private readonly IGameWorld gameWorld;
+  private readonly ICountdownPreferences preferences;
   private readonly IAudioTimeline audioTimeline;
   private readonly IHitSoundScheduler hitSounds;
   private readonly IMetronome metronome;
@@ -24,6 +26,7 @@ internal sealed partial class MidRunCoordinator
 
   internal MidRunCoordinator(
     IGameWorld gameWorld,
+    ICountdownPreferences preferences,
     IAudioTimeline audioTimeline,
     IHitSoundScheduler hitSounds,
     IMetronome metronome,
@@ -34,6 +37,7 @@ internal sealed partial class MidRunCoordinator
   )
   {
     this.gameWorld = gameWorld;
+    this.preferences = preferences;
     this.audioTimeline = audioTimeline;
     this.hitSounds = hitSounds;
     this.metronome = metronome;
@@ -56,7 +60,8 @@ internal sealed partial class MidRunCoordinator
   internal void OnStartRewind(scrController controller, int requestedFloor)
   {
     RestoreAndReset("restart");
-    if (!metronome.IsEnabledForSession)
+    // The mode is read once per playtest start; in Slow mode the frozen start is never armed.
+    if (preferences.Mode != CountdownMode.Enhanced || !metronome.IsEnabledForSession)
     {
       return;
     }

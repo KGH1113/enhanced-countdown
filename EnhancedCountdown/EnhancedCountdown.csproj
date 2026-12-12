@@ -71,6 +71,10 @@
       <HintPath>$(AdofaiManaged)/UnityEngine.AssetBundleModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="UnityEngine.VideoModule">
+      <HintPath>$(AdofaiManaged)/UnityEngine.VideoModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="UnityEngine.InputLegacyModule">
       <HintPath>$(AdofaiManaged)/UnityEngine.InputLegacyModule.dll</HintPath>
       <Private>false</Private>
