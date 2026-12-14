@@ -10,6 +10,7 @@ internal interface IFrozenVisuals
   FrozenVisualWarmupSample CaptureWarmupSample();
   void StartPreLandingMotion(MetronomePlayback? playback);
   void UpdatePreLandingMotion();
+  void HoldBackgroundVideo();
   void RestorePlayer(scrPlayer player);
   void ResumePreparedEffects();
   void RefreezePreparedEffects();

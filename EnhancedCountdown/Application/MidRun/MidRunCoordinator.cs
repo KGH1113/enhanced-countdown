@@ -252,11 +252,13 @@ internal sealed partial class MidRunCoordinator
   {
     if (IsWarming)
     {
+      visuals.HoldBackgroundVideo();
       PumpWarmup();
       return;
     }
     if (IsFrozen)
     {
+      visuals.HoldBackgroundVideo();
       metronome.UpdateDisplay();
       if (metronome.ConsumeDisableRequest())
       {

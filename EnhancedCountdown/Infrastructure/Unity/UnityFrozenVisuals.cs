@@ -4,6 +4,7 @@ using DG.Tweening;
 using EnhancedCountdown.Application.Ports;
 using EnhancedCountdown.Domain.MidRun;
 using UnityEngine;
+using UnityEngine.Video;
 
 namespace EnhancedCountdown.Infrastructure.Unity;
 
@@ -16,6 +17,7 @@ internal sealed class UnityFrozenVisuals : IFrozenVisuals
   private scrVfxPlus frozenVfx;
   private double orbitStartedRealtime;
   private bool preparedEffectsResumed;
+  private bool backgroundVideoHeld;
 
   public void ClearHitTexts()
   {
@@ -61,6 +63,7 @@ internal sealed class UnityFrozenVisuals : IFrozenVisuals
 
     frozenVfx = scrVfxPlus.instance;
     preparedEffectsResumed = false;
+    backgroundVideoHeld = false;
     frozenVfx.pausedTweens.Clear();
     frozenVfx.ScrubToTime((float)logicalSongPosition);
     foreach (Tween tween in frozenVfx.pausedTweens)
@@ -224,6 +227,39 @@ internal sealed class UnityFrozenVisuals : IFrozenVisuals
     }
   }
 
+  // scrVfxPlus.Update starts the background video once the song counts as started (a middle start sets that
+  // before the freeze), seeking it to the frozen song position. The VideoPlayer then runs on its own clock, which
+  // neither Time.timeScale nor the paused listener stops. Run after that Update, so the video stays on the
+  // frame the game seeked to.
+  public void HoldBackgroundVideo()
+  {
+    VideoPlayer video = frozenVfx != null ? frozenVfx.videoBG : null;
+    if (video == null || !video.isPlaying)
+    {
+      return;
+    }
+
+    video.Pause();
+    backgroundVideoHeld = true;
+  }
+
+  private void ReleaseBackgroundVideo()
+  {
+    if (!backgroundVideoHeld)
+    {
+      return;
+    }
+
+    backgroundVideoHeld = false;
+    VideoPlayer video = frozenVfx.videoBG;
+    if (video != null && !video.isPlaying)
+    {
+      // scrVfxPlus starts the video only once per run. Clearing that flag lets its next Update seek the video to
+      // the live song position and play it, the same way it starts the video without a frozen start.
+      frozenVfx.hasPlayed = false;
+    }
+  }
+
   private static double CalculateTravelRadians(scrPlanet planet)
   {
     double timingDirection = planet.planetarySystem.isCW ? 1.0 : -1.0;
@@ -339,6 +375,7 @@ internal sealed class UnityFrozenVisuals : IFrozenVisuals
       return;
     }
 
+    ReleaseBackgroundVideo();
     ResumePreparedEffects();
     frozenVfx.pausedTweens.Clear();
     frozenVfx = null;
