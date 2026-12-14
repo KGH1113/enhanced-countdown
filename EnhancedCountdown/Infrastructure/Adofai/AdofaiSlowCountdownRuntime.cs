@@ -13,9 +13,6 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
   // scrController.Scrub rewinds this many beats before the end of the count unless a pause sets its own count.
   private const int NativeLeadInBeats = 4;
 
-  // Lead the game's ScrubMusicToTime schedules the song with.
-  private const double NativeScrubLeadSeconds = 0.10000000149011612;
-
   // Effect types whose SetStartTime only derives times from the floor, so calling it again after the floor timeline
   // changes is safe. Other overrides (official-level effects) also change state and keep their first start time.
   private static readonly HashSet<string> RetimableEffectDeclarers = new()
@@ -28,26 +25,19 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
 
   private readonly Dictionary<Type, bool> retimableEffectTypes = new();
   private readonly List<DilatedFloor> dilatedFloors = new();
-  private int firstDilatedIndex = -1;
   private scrFloor dilatedStartFloor;
   private float startFloorChartSpeed;
   private float startFloorDilatedSpeed;
-  private scrVfxPlus shiftedVfx;
-  private float chartVideoOffset;
-  private float shiftedVideoOffset;
 
   public bool CanJudgeAtChartTiming => SlowCountdownHooks.ChartTimingAvailable;
 
-  public double ClipTimeAtSongZero
+  public double EarliestScrubPosition
   {
     get
     {
-      // Mirrors scrConductor.ScrubMusicToTime: clip time = song position + addoffset - separate countdown time.
+      // Mirrors scrController.Scrub, which never rewinds before the song's separate countdown time (or zero).
       scrConductor conductor = RequireConductor();
-      double countdownClipTime = conductor.separateCountdownTime
-        ? conductor.crotchetAtStart * conductor.countdownTicks
-        : 0.0;
-      return conductor.addoffset - countdownClipTime;
+      return conductor.separateCountdownTime ? conductor.crotchetAtStart * conductor.adjustedCountdownTicks : 0.0;
     }
   }
 
@@ -118,22 +108,34 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
     return true;
   }
 
-  public int DilateLeadIn(StartFloorTiming chart, double factor, out double countdownEnd, out double firstHit)
+  public int DilateLeadIn(StartFloorTiming chart, double factor, out double countdownEnd, out double leadInAdvance)
   {
     RestoreLeadIn();
     scrLevelMaker levelMaker = ADOBase.lm;
     List<scrFloor> floors = levelMaker.listFloors;
+    int startFloor = chart.StartFloor;
 
     // Dilating every floor from the one holding the lead-in start keeps the whole lead-in on dilated floors, so the
     // dilated lead-in is the native one played at factor times the speed. Floor 0 also carries the level countdown.
-    int first = chart.StartFloor;
+    int first = startFloor;
     while (first > 1 && floors[first].entryTime > chart.LeadInStart)
     {
       first--;
     }
 
-    firstDilatedIndex = first;
-    for (int index = first; index <= chart.StartFloor; index++)
+    // The game derives entry times by adding floor durations from floor 0, so dilating pushes every later floor back.
+    // Floors after the start floor get their chart times back exactly; the rest move earlier by the same amount.
+    int laterFloors = floors.Count - startFloor - 1;
+    var chartEntryTimes = new double[laterFloors];
+    var chartPitchAdjustedEntryTimes = new double[laterFloors];
+    for (int index = 0; index < laterFloors; index++)
+    {
+      scrFloor floor = floors[startFloor + 1 + index];
+      chartEntryTimes[index] = floor.entryTime;
+      chartPitchAdjustedEntryTimes[index] = floor.entryTimePitchAdj;
+    }
+
+    for (int index = first; index <= startFloor; index++)
     {
       scrFloor floor = floors[index];
       float chartSpeed = floor.speed;
@@ -142,75 +144,62 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
       dilatedFloors.Add(new DilatedFloor(floor, chartSpeed, dilatedSpeed));
       floor.speed = dilatedSpeed;
     }
-    dilatedStartFloor = floors[chart.StartFloor];
+    dilatedStartFloor = floors[startFloor];
     startFloorChartSpeed = dilatedFloors[dilatedFloors.Count - 1].ChartSpeed;
     startFloorDilatedSpeed = dilatedFloors[dilatedFloors.Count - 1].DilatedSpeed;
 
-    RebuildTimeline(levelMaker, first);
+    levelMaker.CalculateFloorEntryTimes();
+    double advance = floors[startFloor + 1].entryTime - chart.FirstHit;
+    double pitch = RequireConductor().song.pitch;
+    for (int index = 0; index <= startFloor; index++)
+    {
+      scrFloor floor = floors[index];
+      floor.entryTime -= advance;
+      floor.entryTimePitchAdj = floor.entryTime / pitch;
+    }
+    for (int index = 0; index < laterFloors; index++)
+    {
+      scrFloor floor = floors[startFloor + 1 + index];
+      floor.entryTime = chartEntryTimes[index];
+      floor.entryTimePitchAdj = chartPitchAdjustedEntryTimes[index];
+    }
+
+    RetimeEffects(floors);
     SortPendingEffects();
     countdownEnd = dilatedStartFloor.entryTimeAfterExtraBeats;
-    firstHit = floors[chart.StartFloor + 1].entryTime;
+    leadInAdvance = advance;
     return first;
-  }
-
-  public void ShiftVideo(double chartDelay)
-  {
-    // scrVfxPlus starts the video at song position (countdown offset - vidOffset) and seeks it to
-    // (position - countdown offset + vidOffset); lowering vidOffset by the shift keeps it on the trailing song.
-    scrVfxPlus vfx = scrVfxPlus.instance;
-    if (vfx == null || chartDelay == 0.0)
-    {
-      return;
-    }
-    shiftedVfx = vfx;
-    chartVideoOffset = vfx.vidOffset;
-    shiftedVideoOffset = (float)(vfx.vidOffset - chartDelay);
-    vfx.vidOffset = shiftedVideoOffset;
   }
 
   public bool RestoreLeadIn()
   {
     bool restored = false;
-    if (shiftedVfx != null && shiftedVfx.vidOffset == shiftedVideoOffset)
-    {
-      shiftedVfx.vidOffset = chartVideoOffset;
-      restored = true;
-    }
-    shiftedVfx = null;
-
-    bool floorsRestored = false;
     foreach (DilatedFloor dilated in dilatedFloors)
     {
       // A floor the game rebuilt or recalculated since keeps the game's value.
       if (dilated.Floor != null && dilated.Floor.speed == dilated.DilatedSpeed)
       {
         dilated.Floor.speed = dilated.ChartSpeed;
-        floorsRestored = true;
+        restored = true;
       }
     }
-    int first = firstDilatedIndex;
     dilatedFloors.Clear();
-    firstDilatedIndex = -1;
     dilatedStartFloor = null;
 
     scrLevelMaker levelMaker = ADOBase.lm;
     scrConductor conductor = ADOBase.conductor;
-    if (
-      floorsRestored
-      && levelMaker != null
-      && levelMaker.listFloors != null
-      && conductor != null
-      && conductor.song != null
-    )
+    if (restored && levelMaker != null && levelMaker.listFloors != null && conductor != null && conductor.song != null)
     {
-      RebuildTimeline(levelMaker, first);
+      // Recalculating from the chart speeds also drops the earlier song positions of the lead-in floors.
+      levelMaker.CalculateFloorEntryTimes();
+      RetimeEffects(levelMaker.listFloors);
       // A run that has not started yet (a failed start) must also see its pending effects in chart order.
       if (!conductor.hasSongStarted)
       {
         SortPendingEffects();
       }
     }
-    return restored || floorsRestored;
+    return restored;
   }
 
   public bool IsDilatedStartFloor(scrFloor floor)
@@ -223,29 +212,6 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
     if (dilatedStartFloor != null)
     {
       dilatedStartFloor.speed = chartSpeed ? startFloorChartSpeed : startFloorDilatedSpeed;
-    }
-  }
-
-  public void CompleteShiftedScrub(ShiftedSongStart start)
-  {
-    scrConductor conductor = RequireConductor();
-    double pitch = conductor.song.pitch;
-
-    // ScrubMusicToTime set the clock and every player's last hit for the earlier position it was given.
-    conductor.dspTimeSong -= start.ClockCorrection / pitch;
-    if (ADOBase.playerManager != null)
-    {
-      foreach (scrPlayer player in ADOBase.playerManager)
-      {
-        if (player != null)
-        {
-          player.lastHit += start.ClockCorrection;
-        }
-      }
-    }
-    if (start.StartDelay > 0.0)
-    {
-      conductor.song.SetScheduledStartTime(conductor.dspTime + NativeScrubLeadSeconds + start.StartDelay / pitch);
     }
   }
 
@@ -314,15 +280,12 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
     }
   }
 
-  private void RebuildTimeline(scrLevelMaker levelMaker, int firstChangedFloor)
+  // Every floor's song position may have changed, so every effect start time derived from it is recomputed.
+  private void RetimeEffects(List<scrFloor> floors)
   {
-    levelMaker.CalculateFloorEntryTimes();
     float bpm = RequireConductor().bpm;
-    List<scrFloor> floors = levelMaker.listFloors;
-    // Effects on earlier floors keep their times; the floor timeline only changed from the first dilated floor on.
-    for (int index = Math.Max(0, firstChangedFloor); index < floors.Count; index++)
+    foreach (scrFloor floor in floors)
     {
-      scrFloor floor = floors[index];
       if (floor == null)
       {
         continue;

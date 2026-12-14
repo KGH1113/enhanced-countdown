@@ -6,8 +6,9 @@ using EnhancedCountdown.Domain.Countdown;
 namespace EnhancedCountdown.Application.SlowCountdown;
 
 // Slow mode: the floors of the native lead-in run at a power-of-two fraction (or multiple) of their speed, so the
-// native countdown and the planet keep the count-in tempo until the first hit lands on the next tile. The song plays
-// at its normal speed, started early enough to meet the chart at the first hit.
+// native countdown and the planet keep the count-in tempo until the first hit lands on the next tile. The lead-in
+// starts earlier on the song clock by the time this adds, so the song and everything from the first hit on keep
+// their chart song positions.
 internal sealed class SlowCountdownCoordinator
 {
   private readonly IGameWorld gameWorld;
@@ -109,82 +110,10 @@ internal sealed class SlowCountdownCoordinator
     }
 
     // A failure part way is restored by EndSession, which undoes whatever the runtime changed.
-    int firstFloor = runtime.DilateLeadIn(chart, factor, out double countdownEnd, out double firstHit);
-    session.LeadIn = DilatedLeadIn.Create(chart, firstFloor, factor, countdownEnd, firstHit, chartTiming);
-    runtime.ShiftVideo(session.LeadIn.ChartDelay);
+    int firstFloor = runtime.DilateLeadIn(chart, factor, out double countdownEnd, out double leadInAdvance);
+    session.LeadIn = DilatedLeadIn.Create(chart, firstFloor, factor, countdownEnd, leadInAdvance, chartTiming);
     session.Phase = SlowCountdownPhase.Dilated;
     LogStart(chart, session.LeadIn);
-  }
-
-  internal void OnInitialScrub(int floorNumber)
-  {
-    if (
-      IsDilated
-      && floorNumber == session.LeadIn.StartFloor
-      && gameWorld.CanPrepareInitialScrub(session.Controller, floorNumber)
-    )
-    {
-      session.InitialScrubRunning = true;
-    }
-  }
-
-  internal void OnInitialScrubFinished()
-  {
-    if (session != null)
-    {
-      session.InitialScrubRunning = false;
-    }
-  }
-
-  // Called before scrConductor.ScrubMusicToTime. Moves the initial scrub's music seek earlier by the chart delay.
-  internal bool TryShiftMusicScrub(ref double songPosition, out ShiftedSongStart start)
-  {
-    start = default;
-    if (!IsDilated || !session.InitialScrubRunning)
-    {
-      return false;
-    }
-    // One seek per run: later scrubs (if any) are the game's own.
-    session.InitialScrubRunning = false;
-
-    try
-    {
-      start = ShiftedSongStart.Calculate(songPosition, session.LeadIn.ChartDelay, runtime.ClipTimeAtSongZero);
-    }
-    catch (Exception exception)
-    {
-      logger.LogError("Failed to shift the song for the slow countdown", exception);
-      return false;
-    }
-    if (!start.ChangesScrub)
-    {
-      return false;
-    }
-    songPosition = start.ScrubPosition;
-    return true;
-  }
-
-  // Called after a music scrub that TryShiftMusicScrub moved.
-  internal void OnShiftedMusicScrubbed(ShiftedSongStart start)
-  {
-    try
-    {
-      runtime.CompleteShiftedScrub(start);
-      if (start.StartDelay > 0.0)
-      {
-        logger.Log(
-          string.Format(
-            CultureInfo.InvariantCulture,
-            "Slow countdown: the song starts {0:0.000} s after the scrub because the lead-in reaches before it.",
-            start.StartDelay
-          )
-        );
-      }
-    }
-    catch (Exception exception)
-    {
-      logger.LogError("Failed to realign the song clock for the slow countdown", exception);
-    }
   }
 
   // Returns whether the native Checkpoint_Update should run.
@@ -332,16 +261,29 @@ internal sealed class SlowCountdownCoordinator
     logger.Log(
       string.Format(
         CultureInfo.InvariantCulture,
-        "Slow countdown: native count-in {0:0.#} BPM -> {1:0.#} BPM (x{2}) on floors {3}-{4}; the chart resumes "
-          + "{5:0.000} s later on the song clock; first hit judged {6}.",
+        "Slow countdown: native count-in {0:0.#} BPM -> {1:0.#} BPM (x{2}) on floors {3}-{4}; the lead-in starts "
+          + "{5:0.000} s earlier on the song clock so the chart keeps its timing from the first hit; first hit "
+          + "judged {6}.",
         chart.TickBpm,
         chart.TickBpm * leadIn.Factor,
         leadIn.Factor.ToString("0.######", CultureInfo.InvariantCulture),
         leadIn.FirstFloor,
         leadIn.StartFloor,
-        leadIn.ChartDelay,
+        leadIn.LeadInAdvance,
         leadIn.JudgesAtChartTiming ? "with chart timing" : "as shown"
       )
     );
+
+    double earliest = runtime.EarliestScrubPosition;
+    if (leadIn.LeadInStart < earliest)
+    {
+      logger.Log(
+        string.Format(
+          CultureInfo.InvariantCulture,
+          "Slow countdown: the lead-in would start {0:0.000} s before the song can rewind to; its beginning is cut.",
+          earliest - leadIn.LeadInStart
+        )
+      );
+    }
   }
 }

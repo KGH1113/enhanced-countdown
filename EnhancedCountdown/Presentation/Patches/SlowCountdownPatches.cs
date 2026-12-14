@@ -2,7 +2,6 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using EnhancedCountdown.Bootstrap;
-using EnhancedCountdown.Domain.Countdown;
 using EnhancedCountdown.Infrastructure.Compatibility;
 using HarmonyLib;
 
@@ -42,26 +41,6 @@ internal static class SlowCountdownApplyEventsPatch
   private static void Prefix()
   {
     ModCompositionRoot.SlowCountdown?.OnLevelReloading();
-  }
-}
-
-[HarmonyPatch(typeof(scrConductor), nameof(scrConductor.ScrubMusicToTime))]
-internal static class SlowCountdownMusicScrubPatch
-{
-  [HarmonyPrefix]
-  private static void Prefix(ref double __0, out ShiftedSongStart __state)
-  {
-    __state = default;
-    ModCompositionRoot.SlowCountdown?.TryShiftMusicScrub(ref __0, out __state);
-  }
-
-  [HarmonyPostfix]
-  private static void Postfix(ShiftedSongStart __state)
-  {
-    if (__state.ChangesScrub)
-    {
-      ModCompositionRoot.SlowCountdown?.OnShiftedMusicScrubbed(__state);
-    }
   }
 }
 

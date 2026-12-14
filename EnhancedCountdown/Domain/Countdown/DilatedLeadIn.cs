@@ -5,14 +5,16 @@ namespace EnhancedCountdown.Domain.Countdown;
 // A lead-in whose floors, from the one the native scrub rewinds into up to the start floor, run at Factor times
 // their chart speed. Everything in that stretch of the chart is dilated alike, so the planet orbits at the count-in
 // tempo through the countdown and the start tile, and changes speed only when the first hit lands it on the next
-// tile. The rest of the chart keeps its speed but starts ChartDelay later on the song clock.
+// tile. The dilated stretch starts LeadInAdvance earlier on the song clock instead of pushing the rest of the chart
+// later, so from the first hit on the song clock is the chart's own.
 internal sealed class DilatedLeadIn
 {
   private DilatedLeadIn(
     int startFloor,
     int firstFloor,
     double factor,
-    double chartDelay,
+    double leadInAdvance,
+    double leadInStart,
     double controlStart,
     bool judgesAtChartTiming
   )
@@ -20,7 +22,8 @@ internal sealed class DilatedLeadIn
     StartFloor = startFloor;
     FirstFloor = firstFloor;
     Factor = factor;
-    ChartDelay = chartDelay;
+    LeadInAdvance = leadInAdvance;
+    LeadInStart = leadInStart;
     ControlStart = controlStart;
     JudgesAtChartTiming = judgesAtChartTiming;
   }
@@ -33,9 +36,11 @@ internal sealed class DilatedLeadIn
   // Multiplier applied to the dilated floors' speed; below 1 slows the count-in.
   internal double Factor { get; }
 
-  // How much later the first hit (and every floor after it) sits on the song clock than in the chart. The song is
-  // started this much earlier so it still lines up with the chart from the first hit on.
-  internal double ChartDelay { get; }
+  // How much earlier on the song clock the floors up to the start floor now sit; negative when the count is sped up.
+  internal double LeadInAdvance { get; }
+
+  // Song position the dilated lead-in rewinds to, before the game limits it to the start of the song.
+  internal double LeadInStart { get; }
 
   // Song position from which the player may hit.
   internal double ControlStart { get; }
@@ -48,7 +53,7 @@ internal sealed class DilatedLeadIn
     int firstFloor,
     double factor,
     double dilatedCountdownEnd,
-    double dilatedFirstHit,
+    double leadInAdvance,
     bool judgesAtChartTiming
   )
   {
@@ -57,16 +62,16 @@ internal sealed class DilatedLeadIn
       throw new ArgumentOutOfRangeException(nameof(factor));
     }
 
-    // With chart timing the player also gets control the chart's own time before the first hit, never before the
-    // count ends. Otherwise control starts when the dilated count ends, like the native countdown.
-    double controlStart = judgesAtChartTiming
-      ? Math.Max(dilatedCountdownEnd, dilatedFirstHit - chart.ControlWindow)
-      : dilatedCountdownEnd;
+    double leadInStart = dilatedCountdownEnd - (chart.CountdownEnd - chart.LeadInStart) / factor;
+    // The first hit keeps its chart position, so with chart timing control starts where the chart starts it, never
+    // before the dilated count ends. Otherwise control starts when the dilated count ends, like the native countdown.
+    double controlStart = judgesAtChartTiming ? Math.Max(dilatedCountdownEnd, chart.CountdownEnd) : dilatedCountdownEnd;
     return new DilatedLeadIn(
       chart.StartFloor,
       firstFloor,
       factor,
-      dilatedFirstHit - chart.FirstHit,
+      leadInAdvance,
+      leadInStart,
       controlStart,
       judgesAtChartTiming
     );

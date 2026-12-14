@@ -30,13 +30,6 @@ internal static class InitialScrubPatch
     {
       forceDontStartMusicFourTilesBefore = true;
     }
-    ModCompositionRoot.SlowCountdown?.OnInitialScrub(floorNum);
-  }
-
-  [HarmonyFinalizer]
-  private static void Finalizer()
-  {
-    ModCompositionRoot.SlowCountdown?.OnInitialScrubFinished();
   }
 }
 

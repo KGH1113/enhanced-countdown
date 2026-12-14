@@ -77,11 +77,13 @@ to `CountdownSettings.json` at the mod root and applies from the next playtest s
   two that brings it into the configured BPM range (default 60–240); charts already in range keep the native
   countdown. The tiles of the native lead-in, up to the start tile, run at that multiple of their speed, so the planet
   keeps the count-in tempo through the countdown and the start tile and only changes speed when the first hit lands
-  it on the next tile, like a speed change in the chart. The song plays at its normal speed and fades in during the
-  count, started early enough to meet the chart at the first hit; everything after the first hit keeps the chart's
-  timing. A slowed practice start judges the first hit as shown; a start on a Checkpoint tile, or a count sped up past
-  the chart, judges it with the chart's own timing windows. Hold, midspin and free-roam start tiles keep the native
-  countdown.
+  it on the next tile, like a speed change in the chart. The lead-in starts earlier in the song by the time the slower
+  count adds, so the first hit and everything after it keep their exact chart song positions (TUFReplay recordings
+  line up with their native-countdown playback). The song plays at its normal speed and fades in during the count;
+  when the start tile is too close to the start of the song, the beginning of the lead-in is cut, as with the native
+  countdown. A slowed practice start judges the first hit as shown; a start on a Checkpoint tile, or a count sped up
+  past the chart, judges it with the chart's own timing windows. Hold, midspin and free-roam start tiles keep the
+  native countdown.
 
 Both modes fall back to the native countdown for autoplay, TUFReplay playback and OrbitRender rendering.
 

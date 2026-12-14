@@ -37,7 +37,4 @@ internal readonly struct StartFloorTiming
 
   // The start floor carries an authored Checkpoint event rather than being a practice start.
   internal bool IsCheckpoint { get; }
-
-  // How long before the first hit the chart hands control to the player.
-  internal double ControlWindow => FirstHit - CountdownEnd;
 }
