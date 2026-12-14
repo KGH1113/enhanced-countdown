@@ -75,10 +75,13 @@ to `CountdownSettings.json` at the mod root and applies from the next playtest s
 - **Enhanced** (default): the frozen start and metronome described above.
 - **Slow**: the game's own countdown and lead-in play slower. The native count-in tempo is multiplied by the power of
   two that brings it into the configured BPM range (default 60–240); charts already in range keep the native
-  countdown. Planets, the countdown and level effects run at the slowed speed, and the song stays silent. On the last
-  tick ("Go") the run joins the chart's real timeline: the song starts at its exact chart position and fades in, and
-  first hit stays on the count-in grid (one slowed tick after "Go") and is judged on the real timeline with the
-  chart's own timing windows.
+  countdown. The tiles of the native lead-in, up to the start tile, run at that multiple of their speed, so the planet
+  keeps the count-in tempo through the countdown and the start tile and only changes speed when the first hit lands
+  it on the next tile, like a speed change in the chart. The song plays at its normal speed and fades in during the
+  count, started early enough to meet the chart at the first hit; everything after the first hit keeps the chart's
+  timing. A slowed practice start judges the first hit as shown; a start on a Checkpoint tile, or a count sped up past
+  the chart, judges it with the chart's own timing windows. Hold, midspin and free-roam start tiles keep the native
+  countdown.
 
 Both modes fall back to the native countdown for autoplay, TUFReplay playback and OrbitRender rendering.
 

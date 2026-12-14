@@ -1,54 +1,62 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using DG.Tweening;
+using System.Linq;
 using EnhancedCountdown.Application.Ports;
 using EnhancedCountdown.Domain.Countdown;
 using EnhancedCountdown.Infrastructure.Compatibility;
 using UnityEngine;
-using UnityEngine.Video;
 
 namespace EnhancedCountdown.Infrastructure.Adofai;
 
 internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
 {
-  // Lead for rescheduling the song when a slowed lead-in is cancelled.
-  private const double RealignStartLeadSeconds = 0.05;
+  // scrController.Scrub rewinds this many beats before the end of the count unless a pause sets its own count.
+  private const int NativeLeadInBeats = 4;
 
-  // Level-effect tweens slowed with the lead-in and their own time scale before slowing. Only these follow the song
-  // clock; other tweens (the planet orbit pop-up, the orbit ring, UI fades) are real-time in the game and stay so.
-  private readonly Dictionary<Tween, float> slowedTweens = new();
-  private bool slowMotionActive;
-  private double slowMotionFactor = 1.0;
-  private VideoPlayer slowedVideo;
+  // Lead the game's ScrubMusicToTime schedules the song with.
+  private const double NativeScrubLeadSeconds = 0.10000000149011612;
 
-  public double VisualTime => ADOBase.conductor != null ? ADOBase.conductor.dspTime : AudioSettings.dspTime;
-  public double AudioTime => AudioSettings.dspTime;
-
-  public string GetCompatibilityFailureReason()
+  // Effect types whose SetStartTime only derives times from the floor, so calling it again after the floor timeline
+  // changes is safe. Other overrides (official-level effects) also change state and keep their first start time.
+  private static readonly HashSet<string> RetimableEffectDeclarers = new()
   {
-    if (AdofaiRuntimeApi.ConductorUpdateMethod == null)
+    nameof(ffxPlusBase),
+    nameof(ffxFloorAppearPlus),
+    nameof(ffxFloorDisappearPlus),
+    "ffxAddComponent",
+  };
+
+  private readonly Dictionary<Type, bool> retimableEffectTypes = new();
+  private readonly List<DilatedFloor> dilatedFloors = new();
+  private int firstDilatedIndex = -1;
+  private scrFloor dilatedStartFloor;
+  private float startFloorChartSpeed;
+  private float startFloorDilatedSpeed;
+  private scrVfxPlus shiftedVfx;
+  private float chartVideoOffset;
+  private float shiftedVideoOffset;
+
+  public bool CanJudgeAtChartTiming => SlowCountdownHooks.ChartTimingAvailable;
+
+  public double ClipTimeAtSongZero
+  {
+    get
     {
-      return "scrConductor.Update was not found";
+      // Mirrors scrConductor.ScrubMusicToTime: clip time = song position + addoffset - separate countdown time.
+      scrConductor conductor = RequireConductor();
+      double countdownClipTime = conductor.separateCountdownTime
+        ? conductor.crotchetAtStart * conductor.countdownTicks
+        : 0.0;
+      return conductor.addoffset - countdownClipTime;
     }
-    if (AdofaiRuntimeApi.CheckpointUpdateMethod == null)
-    {
-      return "scrController.Checkpoint_Update was not found";
-    }
-    return null;
   }
 
-  public bool IsActiveConductor(scrConductor conductor)
+  public bool TryReadStartFloor(out StartFloorTiming timing, out string failureReason)
   {
-    return conductor != null && ReferenceEquals(conductor, ADOBase.conductor);
-  }
-
-  public bool TryReadNativeCountdown(out NativeCountdownSnapshot snapshot, out string failureReason)
-  {
-    snapshot = default;
+    timing = default;
     scrConductor conductor = ADOBase.conductor;
-    scrLevelMaker levelMaker = ADOBase.lm;
-    if (conductor?.song == null || levelMaker?.listFloors == null)
+    List<scrFloor> floors = ADOBase.lm?.listFloors;
+    if (conductor?.song == null || floors == null)
     {
       failureReason = "the conductor or level is unavailable";
       return false;
@@ -63,237 +71,300 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
       failureReason = "the level has no countdown (fast takeoff)";
       return false;
     }
-    int checkpoint = GCS.checkpointNum;
-    if (checkpoint <= 0 || checkpoint >= levelMaker.listFloors.Count - 1)
+    int startFloor = GCS.checkpointNum;
+    if (startFloor <= 0 || startFloor >= floors.Count - 1)
     {
       failureReason = "there is no tile after the start tile";
       return false;
     }
-    double pitch = conductor.song.pitch;
-    int ticks = conductor.countdownTicks;
-    if (pitch <= 0.0 || ticks < 1)
+    scrFloor start = floors[startFloor];
+    if (start.holdLength > -1)
     {
-      failureReason = "the song pitch or countdown length is not positive";
+      failureReason = "the start tile is a hold";
+      return false;
+    }
+    if (start.midSpin || start.freeroam)
+    {
+      failureReason = "the start tile is a midspin or free-roam tile";
+      return false;
+    }
+    if (conductor.song.pitch <= 0f || start.speed <= 0f)
+    {
+      failureReason = "the song pitch or start tile speed is not positive";
       return false;
     }
 
-    // GetCountdownTime is linear in its index; index `ticks` is the hit the countdown leads into. Values are
-    // relative to the current dspTimeSong, which cancels out of the interval and the song position.
-    double interval = conductor.GetCountdownTime(1) - conductor.GetCountdownTime(0);
-    double targetSongPosition =
-      (conductor.GetCountdownTime(ticks) - conductor.dspTimeSong) * pitch - conductor.addoffset;
-    if (!IsFinite(interval) || interval <= 0.0 || !IsFinite(targetSongPosition))
+    // GetCountdownTime is the game's own tick schedule; its spacing is one tick in real seconds.
+    double tickSeconds = conductor.GetCountdownTime(1) - conductor.GetCountdownTime(0);
+    if (!IsFinite(tickSeconds) || tickSeconds <= 0.0)
     {
       failureReason = "the native countdown tempo is invalid";
       return false;
     }
 
-    snapshot = new NativeCountdownSnapshot(
-      interval,
-      targetSongPosition,
-      ticks,
-      pitch,
-      scrConductor.calibration_i,
-      conductor.addoffset,
-      ClipOffset(conductor)
+    // Same lead-in as scrController.Scrub: a pause long enough for its own count uses that count instead.
+    int leadInBeats =
+      start.countdownTicks > 1 && start.extraBeats >= start.countdownTicks ? start.countdownTicks : NativeLeadInBeats;
+    double countdownEnd = start.entryTimeAfterExtraBeats;
+    timing = new StartFloorTiming(
+      startFloor,
+      60.0 / tickSeconds,
+      countdownEnd - leadInBeats * conductor.crotchetAtStart / start.speed,
+      countdownEnd,
+      floors[startFloor + 1].entryTime,
+      start.GetComponent<ffxCheckpoint>() != null
     );
     failureReason = null;
     return true;
   }
 
-  public void Apply(SlowLeadInPlan plan)
+  public int DilateLeadIn(StartFloorTiming chart, double factor, out double countdownEnd, out double firstHit)
   {
-    scrConductor conductor = RequireConductor();
-    conductor.dspTimeSong = plan.DspTimeSong;
-    conductor.songposition_minusi = plan.SongPositionAt(conductor.dspTime);
-    conductor.deltaSongPos = 0.0;
-    RefreshPlanetAngles();
+    RestoreLeadIn();
+    scrLevelMaker levelMaker = ADOBase.lm;
+    List<scrFloor> floors = levelMaker.listFloors;
 
-    // Rebuilds hit, hold and countdown sounds against the new clock. The countdown hats come from the patched
-    // GetCountdownTime and therefore follow the slowed ticks.
-    conductor.PlayHitTimes();
-    ScheduleSongSources(conductor, plan.AudioStart);
-    conductor.song.volume = 0f;
-    BeginSlowMotion(plan.Factor);
-  }
-
-  public void SlowStartedEffect(ffxPlusBase effect)
-  {
-    if (slowMotionActive && effect != null)
+    // Dilating every floor from the one holding the lead-in start keeps the whole lead-in on dilated floors, so the
+    // dilated lead-in is the native one played at factor times the speed. Floor 0 also carries the level countdown.
+    int first = chart.StartFloor;
+    while (first > 1 && floors[first].entryTime > chart.LeadInStart)
     {
-      SlowTweens(AdofaiRuntimeApi.GetEffectTweens(effect));
+      first--;
     }
+
+    firstDilatedIndex = first;
+    for (int index = first; index <= chart.StartFloor; index++)
+    {
+      scrFloor floor = floors[index];
+      float chartSpeed = floor.speed;
+      // Power-of-two factors keep the float exact, so restoring finds the speed it set.
+      float dilatedSpeed = (float)(chartSpeed * factor);
+      dilatedFloors.Add(new DilatedFloor(floor, chartSpeed, dilatedSpeed));
+      floor.speed = dilatedSpeed;
+    }
+    dilatedStartFloor = floors[chart.StartFloor];
+    startFloorChartSpeed = dilatedFloors[dilatedFloors.Count - 1].ChartSpeed;
+    startFloorDilatedSpeed = dilatedFloors[dilatedFloors.Count - 1].DilatedSpeed;
+
+    RebuildTimeline(levelMaker, first);
+    SortPendingEffects();
+    countdownEnd = dilatedStartFloor.entryTimeAfterExtraBeats;
+    firstHit = floors[chart.StartFloor + 1].entryTime;
+    return first;
   }
 
-  public void OverrideSongPosition(double songPosition, double deltaSongPosition)
+  public void ShiftVideo(double chartDelay)
   {
-    scrConductor conductor = ADOBase.conductor;
-    if (conductor == null)
+    // scrVfxPlus starts the video at song position (countdown offset - vidOffset) and seeks it to
+    // (position - countdown offset + vidOffset); lowering vidOffset by the shift keeps it on the trailing song.
+    scrVfxPlus vfx = scrVfxPlus.instance;
+    if (vfx == null || chartDelay == 0.0)
     {
       return;
     }
-    conductor.songposition_minusi = songPosition;
-    conductor.deltaSongPos = deltaSongPosition;
+    shiftedVfx = vfx;
+    chartVideoOffset = vfx.vidOffset;
+    shiftedVideoOffset = (float)(vfx.vidOffset - chartDelay);
+    vfx.vidOffset = shiftedVideoOffset;
   }
 
-  public void UpdateSlowMotion(double factor)
+  public bool RestoreLeadIn()
   {
-    // Video backgrounds start on their own once the song position reaches them; keep them at the slowed speed.
-    VideoPlayer video = scrVfxPlus.instance != null ? scrVfxPlus.instance.videoBG : null;
-    AudioSource song = ADOBase.conductor?.song;
-    if (video == null || song == null || !video.isPlaying)
+    bool restored = false;
+    if (shiftedVfx != null && shiftedVfx.vidOffset == shiftedVideoOffset)
     {
-      return;
+      shiftedVfx.vidOffset = chartVideoOffset;
+      restored = true;
     }
-    slowedVideo = video;
-    video.playbackSpeed = (float)(song.pitch * factor);
-  }
+    shiftedVfx = null;
 
-  public void EndSlowMotion()
-  {
-    foreach (KeyValuePair<Tween, float> slowed in slowedTweens)
+    bool floorsRestored = false;
+    foreach (DilatedFloor dilated in dilatedFloors)
     {
-      if (slowed.Key != null && slowed.Key.active)
+      // A floor the game rebuilt or recalculated since keeps the game's value.
+      if (dilated.Floor != null && dilated.Floor.speed == dilated.DilatedSpeed)
       {
-        slowed.Key.timeScale = slowed.Value;
+        dilated.Floor.speed = dilated.ChartSpeed;
+        floorsRestored = true;
       }
     }
-    slowedTweens.Clear();
-    slowMotionActive = false;
-    slowMotionFactor = 1.0;
-    if (slowedVideo != null)
+    int first = firstDilatedIndex;
+    dilatedFloors.Clear();
+    firstDilatedIndex = -1;
+    dilatedStartFloor = null;
+
+    scrLevelMaker levelMaker = ADOBase.lm;
+    scrConductor conductor = ADOBase.conductor;
+    if (
+      floorsRestored
+      && levelMaker != null
+      && levelMaker.listFloors != null
+      && conductor != null
+      && conductor.song != null
+    )
     {
-      AudioSource song = ADOBase.conductor?.song;
-      slowedVideo.playbackSpeed = song != null ? song.pitch : 1f;
+      RebuildTimeline(levelMaker, first);
+      // A run that has not started yet (a failed start) must also see its pending effects in chart order.
+      if (!conductor.hasSongStarted)
+      {
+        SortPendingEffects();
+      }
     }
-    slowedVideo = null;
+    return restored || floorsRestored;
   }
 
-  public void UpdateCheckpointHold(scrController controller, bool allowPlayerControl, double volumeFraction)
+  public bool IsDilatedStartFloor(scrFloor floor)
   {
-    // Mirrors scrController.Checkpoint_Update with the song volume and the start of play owned by the lead-in.
+    return floor != null && dilatedStartFloor != null && ReferenceEquals(floor, dilatedStartFloor);
+  }
+
+  public void UseChartSpeedOnStartFloor(bool chartSpeed)
+  {
+    if (dilatedStartFloor != null)
+    {
+      dilatedStartFloor.speed = chartSpeed ? startFloorChartSpeed : startFloorDilatedSpeed;
+    }
+  }
+
+  public void CompleteShiftedScrub(ShiftedSongStart start)
+  {
+    scrConductor conductor = RequireConductor();
+    double pitch = conductor.song.pitch;
+
+    // ScrubMusicToTime set the clock and every player's last hit for the earlier position it was given.
+    conductor.dspTimeSong -= start.ClockCorrection / pitch;
+    if (ADOBase.playerManager != null)
+    {
+      foreach (scrPlayer player in ADOBase.playerManager)
+      {
+        if (player != null)
+        {
+          player.lastHit += start.ClockCorrection;
+        }
+      }
+    }
+    if (start.StartDelay > 0.0)
+    {
+      conductor.song.SetScheduledStartTime(conductor.dspTime + NativeScrubLeadSeconds + start.StartDelay / pitch);
+    }
+  }
+
+  public void HoldCheckpointUntil(scrController controller, double controlStart)
+  {
+    // Mirrors scrController.Checkpoint_Update except for when player control starts.
     if (ADOBase.isLevelEditor && ADOBase.editor != null && ADOBase.editor.inStrictlyEditingMode)
     {
       return;
     }
 
-    SetSongVolumeFraction(volumeFraction);
-    if (allowPlayerControl)
+    scrConductor conductor = RequireConductor();
+    double position = conductor.songposition_minusi;
+    double countStart = SlowCountdownHooks.GetCheckpointStartTime(controller);
+    double countEnd = ADOBase.lm.listFloors[GCS.checkpointNum].entryTimeAfterExtraBeats;
+    float volumeFraction = countEnd > countStart ? (float)((position - countStart) / (countEnd - countStart)) : 1f;
+    conductor.song.volume = Mathf.Lerp(0f, controller.startVolume, volumeFraction);
+    if (position >= controlStart)
     {
-      scrFloor checkpoint = ADOBase.lm.listFloors[GCS.checkpointNum];
-      if (ADOBase.conductor.songposition_minusi >= checkpoint.entryTimeAfterExtraBeats)
-      {
-        controller.ChangeState(States.PlayerControl);
-        // Checkpoint_Exit restores the full volume; the fade continues until the first hit.
-        SetSongVolumeFraction(volumeFraction);
-      }
+      controller.ChangeState(States.PlayerControl);
     }
 
     scrCamera camera = controller.camy;
     scrPlanet planet = controller.chosenPlanet;
     if (camera != null && camera.followMode && planet != null)
     {
-      camera.topos = planet.transform.position;
+      Vector3 target = planet.transform.position;
+      target.z = camera.transform.position.z;
+      camera.topos = target;
     }
   }
 
-  public bool IsHoldingCheckpoint(scrController controller)
+  public void CheckOvershootAtChartTiming(scrPlayer player, object targetTick, double factor)
   {
-    return controller != null && controller.state == States.Checkpoint;
-  }
-
-  public void SetSongVolumeFraction(double fraction)
-  {
-    AudioSource song = ADOBase.conductor?.song;
-    scrController controller = ADOBase.controller;
-    if (song == null || controller == null)
-    {
-      return;
-    }
-    song.volume = controller.startVolume * Mathf.Clamp01((float)fraction);
-  }
-
-  public void RealignToNativeTimeline(double songPosition)
-  {
+    SlowCountdownHooks.AdjustAngleToTick(player, targetTick);
+    PlanetarySystem system = player.planetarySystem;
+    scrPlanet planet = system?.chosenPlanet;
     scrConductor conductor = RequireConductor();
-    conductor.dspTimeSong = SlowLeadInPlan.AlignDspTimeSong(
-      conductor.dspTime,
-      songPosition,
-      conductor.song.pitch,
-      scrConductor.calibration_i,
-      conductor.addoffset
-    );
-    conductor.songposition_minusi = songPosition;
-    conductor.deltaSongPos = 0.0;
-    ScheduleSongSources(
-      conductor,
-      SongClipStart.Calculate(
-        AudioSettings.dspTime + RealignStartLeadSeconds,
-        conductor.dspTimeSong,
-        conductor.song.pitch,
-        ClipOffset(conductor)
-      )
-    );
-    conductor.PlayHitTimes();
-  }
-
-  private void BeginSlowMotion(double factor)
-  {
-    slowMotionActive = true;
-    slowMotionFactor = factor;
-    // Effects the native scrub started are seeked to the slowed start and keep playing from there.
-    SlowTweens(scrVfxPlus.instance != null ? scrVfxPlus.instance.pausedTweens : null);
-  }
-
-  private void SlowTweens(IEnumerable tweens)
-  {
-    if (tweens == null)
+    scrController controller = ADOBase.controller;
+    List<scrFloor> floors = ADOBase.lm?.listFloors;
+    if (planet?.currfloor == null || controller == null || floors == null)
     {
       return;
     }
-    foreach (object item in tweens)
+
+    // Same limits as scrPlayer.CheckPostHoldFail, taken at the start tile's chart tempo and compared with how far
+    // the planet would be past the hit at chart speed.
+    double countedMargin =
+      scrMisc
+        .GetAdjustedAngleBoundaryInDeg(
+          GCS.difficulty,
+          conductor.bpm * (double)startFloorChartSpeed,
+          conductor.song.pitch
+        )
+        .Counted * (Math.PI / 180.0);
+    double limit =
+      controller.noFail || planet.currfloor.isSafe ? countedMargin * 1.01 : Math.Max(Math.PI, countedMargin * 2.0);
+    double overshoot = (planet.angle - planet.targetExitAngle) / factor;
+    if (!system.isCW)
     {
-      if (item is Tween tween && tween.active && !slowedTweens.ContainsKey(tween))
+      overshoot = -overshoot;
+    }
+    if (controller.gameworld && floors.Count > planet.currfloor.seqID + 1 && overshoot > limit)
+    {
+      player.Die();
+    }
+  }
+
+  private void RebuildTimeline(scrLevelMaker levelMaker, int firstChangedFloor)
+  {
+    levelMaker.CalculateFloorEntryTimes();
+    float bpm = RequireConductor().bpm;
+    List<scrFloor> floors = levelMaker.listFloors;
+    // Effects on earlier floors keep their times; the floor timeline only changed from the first dilated floor on.
+    for (int index = Math.Max(0, firstChangedFloor); index < floors.Count; index++)
+    {
+      scrFloor floor = floors[index];
+      if (floor == null)
       {
-        slowedTweens.Add(tween, tween.timeScale);
-        tween.timeScale = (float)(tween.timeScale * slowMotionFactor);
+        continue;
+      }
+      foreach (ffxPlusBase effect in floor.GetComponents<ffxPlusBase>())
+      {
+        if (effect != null && IsRetimable(effect))
+        {
+          effect.SetStartTime(bpm, effect.degreeOffset);
+        }
       }
     }
   }
 
-  private static void RefreshPlanetAngles()
+  // scrVfxPlus starts pending effects in list order and stops at the first one not yet due, so the list must follow
+  // the new start times. Same ordering as scnGame.PrepVfx; called before the run starts consuming the list.
+  private static void SortPendingEffects()
   {
-    if (ADOBase.playerManager == null)
+    scrVfxPlus vfx = scrVfxPlus.instance;
+    if (vfx == null || vfx.effects == null)
     {
       return;
     }
-    foreach (scrPlayer player in ADOBase.playerManager)
+    vfx.effects = vfx
+      .effects.OrderBy(effect => effect != null ? effect.startTime - effect.startEffectOffset : double.MaxValue)
+      .ThenBy(effect => effect != null && effect.floor != null ? effect.floor.seqID : int.MaxValue)
+      .ToList();
+  }
+
+  private bool IsRetimable(ffxPlusBase effect)
+  {
+    Type type = effect.GetType();
+    if (!retimableEffectTypes.TryGetValue(type, out bool retimable))
     {
-      player?.planetarySystem?.chosenPlanet?.Update_RefreshAngles();
+      Type declarer = type.GetMethod(
+        nameof(ffxPlusBase.SetStartTime),
+        new[] { typeof(float), typeof(float) }
+      )?.DeclaringType;
+      retimable = declarer != null && RetimableEffectDeclarers.Contains(declarer.Name);
+      retimableEffectTypes.Add(type, retimable);
     }
-  }
-
-  private static void ScheduleSongSources(scrConductor conductor, SongClipStart start)
-  {
-    ScheduleSource(conductor.song, start);
-    ScheduleSource(conductor.song2, start);
-    ScheduleSource(conductor.song3, start);
-  }
-
-  private static void ScheduleSource(AudioSource source, SongClipStart start)
-  {
-    if (source == null || source.clip == null)
-    {
-      return;
-    }
-    source.PlayScheduled(start.DspTime);
-    source.time = Mathf.Clamp((float)start.ClipTime, 0f, source.clip.length);
-  }
-
-  private static double ClipOffset(scrConductor conductor)
-  {
-    // Mirrors scrConductor.ScrubMusicToTime, which maps song positions to clip time this way.
-    return conductor.separateCountdownTime ? conductor.crotchetAtStart * conductor.countdownTicks : 0.0;
+    return retimable;
   }
 
   private static scrConductor RequireConductor()
@@ -307,4 +378,18 @@ internal sealed class AdofaiSlowCountdownRuntime : ISlowCountdownRuntime
   }
 
   private static bool IsFinite(double value) => !double.IsNaN(value) && !double.IsInfinity(value);
+
+  private readonly struct DilatedFloor
+  {
+    internal DilatedFloor(scrFloor floor, float chartSpeed, float dilatedSpeed)
+    {
+      Floor = floor;
+      ChartSpeed = chartSpeed;
+      DilatedSpeed = dilatedSpeed;
+    }
+
+    internal scrFloor Floor { get; }
+    internal float ChartSpeed { get; }
+    internal float DilatedSpeed { get; }
+  }
 }

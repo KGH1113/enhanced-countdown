@@ -1,42 +1,66 @@
-using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
-using EnhancedCountdown.Application.SlowCountdown;
 using EnhancedCountdown.Bootstrap;
+using EnhancedCountdown.Domain.Countdown;
 using EnhancedCountdown.Infrastructure.Compatibility;
 using HarmonyLib;
 
 namespace EnhancedCountdown.Presentation.Patches;
 
+// Any (re)play of the level rebuilds the floor layout; dilated floors are restored before the game reads them.
 [HarmonyPatch]
-internal static class SlowCountdownConductorUpdatePatch
+internal static class SlowCountdownLevelPlayPatch
 {
-  private static bool Prepare()
+  private static IEnumerable<MethodBase> TargetMethods()
   {
-    return AdofaiRuntimeApi.ConductorUpdateMethod != null;
+    return AccessTools
+      .GetDeclaredMethods(typeof(scnGame))
+      .Where(method => !method.IsStatic && method.Name == nameof(scnGame.Play))
+      .Cast<MethodBase>();
   }
 
-  private static MethodBase TargetMethod()
+  [HarmonyPrefix]
+  private static void Prefix()
   {
-    return AdofaiRuntimeApi.ConductorUpdateMethod;
-  }
-
-  [HarmonyPostfix]
-  private static void Postfix(scrConductor __instance)
-  {
-    ModCompositionRoot.SlowCountdown?.OnConductorUpdated(__instance);
+    ModCompositionRoot.SlowCountdown?.OnLevelReloading();
   }
 }
 
-[HarmonyPatch(typeof(scrConductor), nameof(scrConductor.GetCountdownTime))]
-internal static class SlowCountdownTimePatch
+[HarmonyPatch]
+internal static class SlowCountdownApplyEventsPatch
 {
-  [HarmonyPostfix]
-  private static void Postfix(scrConductor __instance, int __0, ref double __result)
+  private static IEnumerable<MethodBase> TargetMethods()
   {
-    SlowCountdownCoordinator coordinator = ModCompositionRoot.SlowCountdown;
-    if (coordinator != null && coordinator.TryGetCountdownTime(__instance, __0, out double audioTime))
+    return AccessTools
+      .GetDeclaredMethods(typeof(scnGame))
+      .Where(method => method.Name == nameof(scnGame.ApplyEventsToFloors))
+      .Cast<MethodBase>();
+  }
+
+  [HarmonyPrefix]
+  private static void Prefix()
+  {
+    ModCompositionRoot.SlowCountdown?.OnLevelReloading();
+  }
+}
+
+[HarmonyPatch(typeof(scrConductor), nameof(scrConductor.ScrubMusicToTime))]
+internal static class SlowCountdownMusicScrubPatch
+{
+  [HarmonyPrefix]
+  private static void Prefix(ref double __0, out ShiftedSongStart __state)
+  {
+    __state = default;
+    ModCompositionRoot.SlowCountdown?.TryShiftMusicScrub(ref __0, out __state);
+  }
+
+  [HarmonyPostfix]
+  private static void Postfix(ShiftedSongStart __state)
+  {
+    if (__state.ChangesScrub)
     {
-      __result = audioTime;
+      ModCompositionRoot.SlowCountdown?.OnShiftedMusicScrubbed(__state);
     }
   }
 }
@@ -58,29 +82,5 @@ internal static class SlowCountdownCheckpointHoldPatch
   private static bool Prefix(scrController __instance)
   {
     return ModCompositionRoot.SlowCountdown?.RunCheckpointUpdate(__instance) ?? true;
-  }
-}
-
-[HarmonyPatch(typeof(scrVfxPlus), nameof(scrVfxPlus.ScrubToTime))]
-internal static class SlowCountdownVfxScrubPatch
-{
-  [HarmonyPrefix]
-  private static void Prefix(ref float __0)
-  {
-    SlowCountdownCoordinator coordinator = ModCompositionRoot.SlowCountdown;
-    if (coordinator != null && coordinator.TryTakeVfxScrubTime(__0, out double scrubTime))
-    {
-      __0 = (float)scrubTime;
-    }
-  }
-}
-
-[HarmonyPatch(typeof(ffxPlusBase), nameof(ffxPlusBase.StartEffect), new Type[0])]
-internal static class SlowCountdownEffectStartPatch
-{
-  [HarmonyPostfix]
-  private static void Postfix(ffxPlusBase __instance)
-  {
-    ModCompositionRoot.SlowCountdown?.OnEffectStarted(__instance);
   }
 }

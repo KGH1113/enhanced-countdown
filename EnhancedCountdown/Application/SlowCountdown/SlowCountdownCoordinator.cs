@@ -5,18 +5,18 @@ using EnhancedCountdown.Domain.Countdown;
 
 namespace EnhancedCountdown.Application.SlowCountdown;
 
-// Slow mode: the native middle-start countdown and lead-in play at a power-of-two fraction (or multiple) of their
-// speed, then join the chart's real timeline one slowed tick before the first hit.
+// Slow mode: the floors of the native lead-in run at a power-of-two fraction (or multiple) of their speed, so the
+// native countdown and the planet keep the count-in tempo until the first hit lands on the next tile. The song plays
+// at its normal speed, started early enough to meet the chart at the first hit.
 internal sealed class SlowCountdownCoordinator
 {
-  // Same scheduling lead the native ScrubMusicToTime uses before the song clock starts moving.
-  private const double StartLeadSeconds = 0.1;
-
   private readonly IGameWorld gameWorld;
   private readonly ICountdownPreferences preferences;
   private readonly ISlowCountdownRuntime runtime;
   private readonly IModLogger logger;
   private SlowCountdownSession session;
+  private int hitJudgementNesting;
+  private bool reportedMissingChartTiming;
 
   internal SlowCountdownCoordinator(
     IGameWorld gameWorld,
@@ -31,20 +31,16 @@ internal sealed class SlowCountdownCoordinator
     this.logger = logger;
   }
 
-  private bool IsActive => session?.Phase == SlowCountdownPhase.Active;
+  private bool IsDilated => session?.Phase == SlowCountdownPhase.Dilated;
+
+  private bool JudgesAtChartTiming => IsDilated && session.LeadIn.JudgesAtChartTiming && session.ChartTimingUsable;
 
   internal void OnStartRewind(scrController controller, int requestedFloor)
   {
-    Abandon();
+    EndSession();
     // The mode is read once per playtest start; changing it mid-run only affects the next start.
     if (preferences.Mode != CountdownMode.Slow || gameWorld.GetNativeCountdownFallbackReason() != null)
     {
-      return;
-    }
-    string failureReason = runtime.GetCompatibilityFailureReason();
-    if (failureReason != null)
-    {
-      logger.Log("Slow countdown unavailable, using the native countdown: " + failureReason);
       return;
     }
     int startFloor = gameWorld.ResolveStartFloor(requestedFloor);
@@ -54,279 +50,297 @@ internal sealed class SlowCountdownCoordinator
     }
   }
 
-  internal void OnInitialScrub(int floorNumber)
+  // Runs once Start_Rewind has laid out the run's floor timeline and before the initial scrub reads it.
+  internal void OnStartRewound(scrController controller)
   {
-    if (
-      session?.Phase != SlowCountdownPhase.Armed
-      || !gameWorld.CanPrepareInitialScrub(session.Controller, floorNumber)
-    )
+    if (session?.Phase != SlowCountdownPhase.Armed || controller != session.Controller)
     {
       return;
     }
 
     try
     {
-      if (!runtime.TryReadNativeCountdown(out NativeCountdownSnapshot native, out string failureReason))
-      {
-        logger.Log("Slow countdown skipped, using the native countdown: " + failureReason);
-        session = null;
-        return;
-      }
+      DilateLeadIn();
+    }
+    catch (Exception exception)
+    {
+      logger.LogError("Failed to slow the countdown, using the native countdown", exception);
+      EndSession();
+    }
+  }
 
-      int exponent = SlowCountdownTempo.ChooseExponent(native.TickBpm, session.Range);
-      if (exponent == 0)
+  private void DilateLeadIn()
+  {
+    if (!runtime.TryReadStartFloor(out StartFloorTiming chart, out string failureReason))
+    {
+      logger.Log("Slow countdown skipped, using the native countdown: " + failureReason);
+      session = null;
+      return;
+    }
+
+    int exponent = SlowCountdownTempo.ChooseExponent(chart.TickBpm, session.Range);
+    if (exponent == 0)
+    {
+      logger.Log(
+        string.Format(
+          CultureInfo.InvariantCulture,
+          "Slow countdown: native count-in {0:0.#} BPM is already within {1}-{2} BPM.",
+          chart.TickBpm,
+          session.Range.MinimumBpm,
+          session.Range.MaximumBpm
+        )
+      );
+      session = null;
+      return;
+    }
+
+    double factor = SlowCountdownTempo.FactorFor(exponent);
+    // A slowed practice start is judged as the player sees it. An authored checkpoint, or a count sped up past the
+    // chart, keeps the chart's own timing windows for the first hit.
+    bool chartTiming = factor > 1.0 || chart.IsCheckpoint;
+    if (chartTiming && !runtime.CanJudgeAtChartTiming)
+    {
+      if (!reportedMissingChartTiming)
+      {
+        reportedMissingChartTiming = true;
+        logger.Log("Slow countdown: this game build cannot judge the first hit with chart timing; judging as shown.");
+      }
+      chartTiming = false;
+    }
+
+    // A failure part way is restored by EndSession, which undoes whatever the runtime changed.
+    int firstFloor = runtime.DilateLeadIn(chart, factor, out double countdownEnd, out double firstHit);
+    session.LeadIn = DilatedLeadIn.Create(chart, firstFloor, factor, countdownEnd, firstHit, chartTiming);
+    runtime.ShiftVideo(session.LeadIn.ChartDelay);
+    session.Phase = SlowCountdownPhase.Dilated;
+    LogStart(chart, session.LeadIn);
+  }
+
+  internal void OnInitialScrub(int floorNumber)
+  {
+    if (
+      IsDilated
+      && floorNumber == session.LeadIn.StartFloor
+      && gameWorld.CanPrepareInitialScrub(session.Controller, floorNumber)
+    )
+    {
+      session.InitialScrubRunning = true;
+    }
+  }
+
+  internal void OnInitialScrubFinished()
+  {
+    if (session != null)
+    {
+      session.InitialScrubRunning = false;
+    }
+  }
+
+  // Called before scrConductor.ScrubMusicToTime. Moves the initial scrub's music seek earlier by the chart delay.
+  internal bool TryShiftMusicScrub(ref double songPosition, out ShiftedSongStart start)
+  {
+    start = default;
+    if (!IsDilated || !session.InitialScrubRunning)
+    {
+      return false;
+    }
+    // One seek per run: later scrubs (if any) are the game's own.
+    session.InitialScrubRunning = false;
+
+    try
+    {
+      start = ShiftedSongStart.Calculate(songPosition, session.LeadIn.ChartDelay, runtime.ClipTimeAtSongZero);
+    }
+    catch (Exception exception)
+    {
+      logger.LogError("Failed to shift the song for the slow countdown", exception);
+      return false;
+    }
+    if (!start.ChangesScrub)
+    {
+      return false;
+    }
+    songPosition = start.ScrubPosition;
+    return true;
+  }
+
+  // Called after a music scrub that TryShiftMusicScrub moved.
+  internal void OnShiftedMusicScrubbed(ShiftedSongStart start)
+  {
+    try
+    {
+      runtime.CompleteShiftedScrub(start);
+      if (start.StartDelay > 0.0)
       {
         logger.Log(
           string.Format(
             CultureInfo.InvariantCulture,
-            "Slow countdown: native count-in {0:0.#} BPM is already within {1}-{2} BPM.",
-            native.TickBpm,
-            session.Range.MinimumBpm,
-            session.Range.MaximumBpm
+            "Slow countdown: the song starts {0:0.000} s after the scrub because the lead-in reaches before it.",
+            start.StartDelay
           )
         );
-        session = null;
-        return;
       }
-
-      session.Native = native;
-      session.Shape = SlowLeadInShape.Create(
-        native.TargetSongPosition,
-        native.TickSongInterval,
-        native.CountdownTicks,
-        exponent
-      );
-      // The native scrub applies effects up to its own lead-in start; effects after the slowed start must
-      // instead play live, at the slowed speed, as the lead-in reaches them.
-      session.PendingVfxScrubTime = session.Shape.StartSongPosition;
-      session.Phase = SlowCountdownPhase.WaitingForSchedule;
     }
     catch (Exception exception)
     {
-      logger.LogError("Failed to plan the slow countdown", exception);
-      session = null;
+      logger.LogError("Failed to realign the song clock for the slow countdown", exception);
     }
-  }
-
-  internal bool TryTakeVfxScrubTime(double nativeScrubTime, out double scrubTime)
-  {
-    scrubTime = nativeScrubTime;
-    if (session?.Phase != SlowCountdownPhase.WaitingForSchedule || !session.PendingVfxScrubTime.HasValue)
-    {
-      return false;
-    }
-
-    double planned = session.PendingVfxScrubTime.Value;
-    session.PendingVfxScrubTime = null;
-    if (planned >= nativeScrubTime)
-    {
-      return false;
-    }
-    scrubTime = planned;
-    return true;
-  }
-
-  internal void OnMusicScheduled(scrController controller)
-  {
-    if (session == null || controller != session.Controller)
-    {
-      return;
-    }
-    if (session.Phase != SlowCountdownPhase.WaitingForSchedule || !gameWorld.CanHandleMusicScheduled(controller))
-    {
-      session = null;
-      return;
-    }
-
-    try
-    {
-      NativeCountdownSnapshot native = session.Native;
-      double startTime = runtime.VisualTime + StartLeadSeconds + Math.Max(0.0, native.Calibration);
-      SlowLeadInPlan plan = SlowLeadInPlan.Create(
-        session.Shape,
-        native.Pitch,
-        native.Calibration,
-        native.AddOffset,
-        native.ClipOffset,
-        startTime
-      );
-      session.Plan = plan;
-      // Active before applying: rescheduling the countdown hats reads the slowed countdown times.
-      session.Phase = SlowCountdownPhase.Active;
-      session.SlowMotionActive = true;
-      runtime.Apply(plan);
-      session.LastSongPosition = plan.SongPositionAt(runtime.VisualTime);
-      LogStart(native, plan);
-    }
-    catch (Exception exception)
-    {
-      logger.LogError("Failed to start the slow countdown", exception);
-      Collapse();
-    }
-  }
-
-  internal void OnConductorUpdated(scrConductor conductor)
-  {
-    if (!IsActive || !runtime.IsActiveConductor(conductor))
-    {
-      return;
-    }
-
-    double now = runtime.VisualTime;
-    if (!session.Plan.IsSlowed(now))
-    {
-      // The conductor's own formula already follows the plan from the switch onward.
-      return;
-    }
-    double position = session.Plan.SongPositionAt(now);
-    runtime.OverrideSongPosition(position, Math.Max(0.0, position - session.LastSongPosition));
-    session.LastSongPosition = position;
-  }
-
-  internal void OnEffectStarted(ffxPlusBase effect)
-  {
-    if (IsActive && session.SlowMotionActive && session.Plan.IsSlowed(runtime.VisualTime))
-    {
-      runtime.SlowStartedEffect(effect);
-    }
-  }
-
-  internal bool TryGetCountdownTime(scrConductor conductor, int index, out double audioTime)
-  {
-    audioTime = 0.0;
-    if (!IsActive || !runtime.IsActiveConductor(conductor))
-    {
-      return false;
-    }
-    audioTime = session.Plan.CountdownTickAudioTime(index);
-    return true;
   }
 
   // Returns whether the native Checkpoint_Update should run.
   internal bool RunCheckpointUpdate(scrController controller)
   {
-    if (!IsActive || controller != session.Controller)
+    if (!JudgesAtChartTiming || controller != session.Controller)
     {
       return true;
     }
 
-    SlowLeadInPlan plan = session.Plan;
-    // Play must not start while the timeline is slowed, so the first hit is always judged on the real timeline.
-    bool allowPlayerControl = !plan.IsSlowed(runtime.VisualTime);
-    runtime.UpdateCheckpointHold(controller, allowPlayerControl, plan.VolumeFractionAt(runtime.AudioTime));
-    return false;
-  }
-
-  internal void Pump()
-  {
-    if (!IsActive)
+    try
     {
-      return;
+      runtime.HoldCheckpointUntil(controller, session.LeadIn.ControlStart);
+      return false;
     }
-    if (!gameWorld.IsRuntimeValid(session.Controller))
+    catch (Exception exception)
     {
-      Abandon();
-      return;
-    }
-
-    SlowLeadInPlan plan = session.Plan;
-    bool slowed = plan.IsSlowed(runtime.VisualTime);
-    if (slowed)
-    {
-      runtime.UpdateSlowMotion(plan.Factor);
-    }
-    else if (session.SlowMotionActive)
-    {
-      runtime.EndSlowMotion();
-      session.SlowMotionActive = false;
-    }
-
-    if (runtime.IsHoldingCheckpoint(session.Controller))
-    {
-      return;
-    }
-    double volumeFraction = plan.VolumeFractionAt(runtime.AudioTime);
-    runtime.SetSongVolumeFraction(volumeFraction);
-    if (!slowed && volumeFraction >= 1.0)
-    {
-      session = null;
+      DisableChartTiming("hold player control", exception);
+      return true;
     }
   }
 
-  internal void OnPauseRequested(scrController controller)
+  // Called around scrPlanet.SwitchChosen; returns whether ExitHitJudgement must be called.
+  internal bool EnterHitJudgement(scrPlanet planet)
   {
-    if (IsActive && controller == session.Controller && gameWorld.IsPauseRequest(controller))
+    if (!JudgesAtChartTiming || planet == null || !runtime.IsDilatedStartFloor(planet.currfloor))
     {
-      Collapse();
+      return false;
+    }
+    hitJudgementNesting++;
+    return true;
+  }
+
+  internal void ExitHitJudgement()
+  {
+    if (hitJudgementNesting > 0)
+    {
+      hitJudgementNesting--;
     }
   }
 
-  internal void OnEditorPlayModeExited()
+  // Hit-margin inputs while the first hit leaves the dilated start floor, converted to chart speed.
+  internal void ToChartTiming(ref float floorBpm)
   {
-    Abandon();
-  }
-
-  internal void Shutdown()
-  {
-    Collapse();
-  }
-
-  // Ends the session and returns a run that is still playing to the native timeline at its current position.
-  private void Collapse()
-  {
-    SlowCountdownSession current = session;
-    // Cleared first so the native countdown times and checkpoint update apply while realigning.
-    session = null;
-    if (current?.Phase != SlowCountdownPhase.Active)
+    if (hitJudgementNesting > 0 && JudgesAtChartTiming)
     {
-      return;
+      floorBpm = (float)session.LeadIn.ToChartBpm(floorBpm);
+    }
+  }
+
+  internal void ToChartTiming(ref float hitAngle, float referenceAngle, ref float floorBpm)
+  {
+    if (hitJudgementNesting > 0 && JudgesAtChartTiming)
+    {
+      hitAngle = (float)session.LeadIn.ToChartAngle(hitAngle, referenceAngle);
+      floorBpm = (float)session.LeadIn.ToChartBpm(floorBpm);
+    }
+  }
+
+  // Called before scrHitErrorMeter.AddHit; returns whether FinishErrorMeterHit must be called.
+  internal bool PrepareErrorMeterHit(ref float angleDifference, scrFloor hitFloor)
+  {
+    if (!JudgesAtChartTiming || !runtime.IsDilatedStartFloor(hitFloor))
+    {
+      return false;
+    }
+    // The meter scales the angle by the floor's own tempo, so it reads the chart speed while it does.
+    angleDifference = (float)(angleDifference / session.LeadIn.Factor);
+    runtime.UseChartSpeedOnStartFloor(true);
+    return true;
+  }
+
+  internal void FinishErrorMeterHit()
+  {
+    runtime.UseChartSpeedOnStartFloor(false);
+  }
+
+  // Returns whether the native scrPlayer.CheckPostHoldFail should run.
+  internal bool RunOvershootCheck(scrPlayer player, object[] arguments)
+  {
+    if (!JudgesAtChartTiming || player?.planetarySystem?.chosenPlanet == null)
+    {
+      return true;
+    }
+    if (!runtime.IsDilatedStartFloor(player.planetarySystem.chosenPlanet.currfloor))
+    {
+      return true;
     }
 
     try
     {
-      double now = runtime.VisualTime;
-      if (current.Plan.IsSlowed(now))
+      object targetTick = arguments != null && arguments.Length > 0 ? arguments[0] : null;
+      runtime.CheckOvershootAtChartTiming(player, targetTick, session.LeadIn.Factor);
+      return false;
+    }
+    catch (Exception exception)
+    {
+      DisableChartTiming("check the first hit's late limit", exception);
+      return true;
+    }
+  }
+
+  // The level is being rebuilt or played again; dilated floors must not leak into the new layout.
+  internal void OnLevelReloading()
+  {
+    EndSession();
+  }
+
+  internal void OnEditorPlayModeExited()
+  {
+    EndSession();
+  }
+
+  internal void Shutdown()
+  {
+    EndSession();
+  }
+
+  private void DisableChartTiming(string action, Exception exception)
+  {
+    session.ChartTimingUsable = false;
+    hitJudgementNesting = 0;
+    logger.LogError("Slow countdown could not " + action + " with chart timing; judging as shown", exception);
+  }
+
+  private void EndSession()
+  {
+    session = null;
+    hitJudgementNesting = 0;
+    try
+    {
+      if (runtime.RestoreLeadIn())
       {
-        runtime.RealignToNativeTimeline(current.Plan.SongPositionAt(now));
-      }
-      else if (!runtime.IsHoldingCheckpoint(current.Controller))
-      {
-        runtime.SetSongVolumeFraction(1.0);
+        logger.Log("Slow countdown: restored the chart speed of the lead-in floors.");
       }
     }
     catch (Exception exception)
     {
-      logger.LogError("Failed to return the slowed lead-in to the native timeline", exception);
-    }
-    finally
-    {
-      runtime.EndSlowMotion();
+      logger.LogError("Failed to restore the chart speed of the lead-in floors", exception);
     }
   }
 
-  // Ends the session when the run itself is being reset or left.
-  private void Abandon()
-  {
-    SlowCountdownSession current = session;
-    session = null;
-    if (current?.Phase == SlowCountdownPhase.Active)
-    {
-      runtime.EndSlowMotion();
-    }
-  }
-
-  private void LogStart(NativeCountdownSnapshot native, SlowLeadInPlan plan)
+  private void LogStart(StartFloorTiming chart, DilatedLeadIn leadIn)
   {
     logger.Log(
       string.Format(
         CultureInfo.InvariantCulture,
-        "Slow countdown: native count-in {0:0.#} BPM -> {1:0.#} BPM (x{2}); real-time play resumes {3:0.000} s "
-          + "before the first hit, lead-in {4:0.000} s.",
-        native.TickBpm,
-        native.TickBpm * plan.Factor,
-        plan.Factor.ToString("0.######", CultureInfo.InvariantCulture),
-        plan.TargetTime - plan.SwitchTime,
-        plan.TargetTime - plan.StartTime
+        "Slow countdown: native count-in {0:0.#} BPM -> {1:0.#} BPM (x{2}) on floors {3}-{4}; the chart resumes "
+          + "{5:0.000} s later on the song clock; first hit judged {6}.",
+        chart.TickBpm,
+        chart.TickBpm * leadIn.Factor,
+        leadIn.Factor.ToString("0.######", CultureInfo.InvariantCulture),
+        leadIn.FirstFloor,
+        leadIn.StartFloor,
+        leadIn.ChartDelay,
+        leadIn.JudgesAtChartTiming ? "with chart timing" : "as shown"
       )
     );
   }

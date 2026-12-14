@@ -1,5 +1,5 @@
-using HarmonyLib;
 using EnhancedCountdown.Bootstrap;
+using HarmonyLib;
 
 namespace EnhancedCountdown.Presentation.Patches;
 
@@ -11,6 +11,12 @@ internal static class StartRewindPatch
   {
     ModCompositionRoot.Coordinator?.OnStartRewind(__instance, _currentSeqID);
     ModCompositionRoot.SlowCountdown?.OnStartRewind(__instance, _currentSeqID);
+  }
+
+  [HarmonyPostfix]
+  private static void Postfix(scrController __instance)
+  {
+    ModCompositionRoot.SlowCountdown?.OnStartRewound(__instance);
   }
 }
 
@@ -26,6 +32,12 @@ internal static class InitialScrubPatch
     }
     ModCompositionRoot.SlowCountdown?.OnInitialScrub(floorNum);
   }
+
+  [HarmonyFinalizer]
+  private static void Finalizer()
+  {
+    ModCompositionRoot.SlowCountdown?.OnInitialScrubFinished();
+  }
 }
 
 [HarmonyPatch(typeof(scrController), "OnMusicScheduled")]
@@ -35,7 +47,6 @@ internal static class MusicScheduledPatch
   private static void Postfix(scrController __instance)
   {
     ModCompositionRoot.Coordinator?.OnMusicScheduled(__instance);
-    ModCompositionRoot.SlowCountdown?.OnMusicScheduled(__instance);
   }
 }
 
@@ -46,7 +57,6 @@ internal static class PauseFrozenStartPatch
   private static void Prefix(scrController __instance)
   {
     ModCompositionRoot.Coordinator?.OnPauseRequested(__instance);
-    ModCompositionRoot.SlowCountdown?.OnPauseRequested(__instance);
   }
 }
 

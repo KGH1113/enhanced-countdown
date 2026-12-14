@@ -4,31 +4,39 @@ namespace EnhancedCountdown.Application.Ports;
 
 internal interface ISlowCountdownRuntime
 {
-  // The conductor clock that songposition_minusi is computed from.
-  double VisualTime { get; }
+  // Whether this game build has every hook needed to judge the first hit of a dilated lead-in with chart timing.
+  bool CanJudgeAtChartTiming { get; }
 
-  // The audio DSP clock used for scheduled sounds.
-  double AudioTime { get; }
+  // Clip time the game's music scrub seeks to for song position zero.
+  double ClipTimeAtSongZero { get; }
 
-  string GetCompatibilityFailureReason();
-  bool IsActiveConductor(scrConductor conductor);
-  bool TryReadNativeCountdown(out NativeCountdownSnapshot snapshot, out string failureReason);
+  bool TryReadStartFloor(out StartFloorTiming timing, out string failureReason);
 
-  // Moves the run onto the slowed timeline: song clock, countdown and hit sounds, delayed song start, and the
-  // level-effect tweens already started by the scrub.
-  void Apply(SlowLeadInPlan plan);
-  void OverrideSongPosition(double songPosition, double deltaSongPosition);
+  // Multiplies the speed of every floor from the one the native lead-in starts on up to the start floor by factor,
+  // then rebuilds the floor and level-effect timeline. Returns the first dilated floor and the dilated end of the
+  // count and first hit.
+  int DilateLeadIn(StartFloorTiming chart, double factor, out double countdownEnd, out double firstHit);
 
-  // Slows the tweens of a level effect that started while the lead-in is slowed.
-  void SlowStartedEffect(ffxPlusBase effect);
-  void UpdateSlowMotion(double factor);
-  void EndSlowMotion();
+  // Keeps the video background in step with the song, which trails the song clock by chartDelay.
+  void ShiftVideo(double chartDelay);
 
-  // Stand-in for scrController.Checkpoint_Update while the lead-in owns the song volume and the start of play.
-  void UpdateCheckpointHold(scrController controller, bool allowPlayerControl, double volumeFraction);
-  bool IsHoldingCheckpoint(scrController controller);
-  void SetSongVolumeFraction(double fraction);
+  // Returns dilated floors to their chart speed and undoes the video shift. Returns whether anything was restored.
+  bool RestoreLeadIn();
 
-  // Puts the run back on the native real-speed timeline at the given song position.
-  void RealignToNativeTimeline(double songPosition);
+  bool IsDilatedStartFloor(scrFloor floor);
+
+  // Switches the dilated start floor between its chart speed and its dilated speed.
+  void UseChartSpeedOnStartFloor(bool chartSpeed);
+
+  // Moves the song clock and hit times back to the requested scrub position after a shifted scrub, and delays the
+  // clip start when the shift reached before the clip's first sample.
+  void CompleteShiftedScrub(ShiftedSongStart start);
+
+  // Stand-in for scrController.Checkpoint_Update that fades the song in like the game but holds player control until
+  // controlStart.
+  void HoldCheckpointUntil(scrController controller, double controlStart);
+
+  // Stand-in for scrPlayer.CheckPostHoldFail on the dilated start floor: the player dies after overshooting the
+  // first hit by as long as the chart allows, not by the same dilated angle.
+  void CheckOvershootAtChartTiming(scrPlayer player, object targetTick, double factor);
 }
