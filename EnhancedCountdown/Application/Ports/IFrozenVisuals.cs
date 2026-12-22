@@ -6,6 +6,7 @@ internal interface IFrozenVisuals
 {
   void ClearHitTexts();
   void HideStartUi(scrController controller);
+  void FinishPlanetPopIn();
   void ScrubToTime(double logicalSongPosition);
   FrozenVisualWarmupSample CaptureWarmupSample();
   void StartPreLandingMotion(MetronomePlayback? playback);

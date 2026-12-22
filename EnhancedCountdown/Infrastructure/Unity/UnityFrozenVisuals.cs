@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using DG.Tweening;
+using DG.Tweening.Core;
+using DG.Tweening.Plugins.Options;
 using EnhancedCountdown.Application.Ports;
 using EnhancedCountdown.Domain.MidRun;
 using UnityEngine;
@@ -43,6 +45,45 @@ internal sealed class UnityFrozenVisuals : IFrozenVisuals
       HitTextDeadField?.SetValue(hitText, true);
       hitText.gameObject.SetActive(false);
     }
+  }
+
+  // scrController.OnMusicScheduled tweens each chosen planet's radius out to the start floor's over at most half a
+  // second, which the native count normally covers. A frozen start skips that count and timeScale 0 holds the tween,
+  // so it would run right after the first hit and pull the radius back to the start floor's, undoing a radius change
+  // on the landed floor. Finish it now, before automatic tiles move the planet.
+  public void FinishPlanetPopIn()
+  {
+    foreach (Tween tween in DOTween.PlayingTweens() ?? new List<Tween>())
+    {
+      if (tween is TweenerCore<float, float, FloatOptions> tweener && IsPlanetPopIn(tweener))
+      {
+        tweener.Complete();
+      }
+    }
+  }
+
+  private static bool IsPlanetPopIn(TweenerCore<float, float, FloatOptions> tweener)
+  {
+    Type closure = tweener.setter?.Target?.GetType();
+    if (closure == null || closure.DeclaringType != typeof(scrController))
+    {
+      return false;
+    }
+
+    foreach (
+      System.Reflection.FieldInfo field in closure.GetFields(
+        System.Reflection.BindingFlags.Instance
+          | System.Reflection.BindingFlags.Public
+          | System.Reflection.BindingFlags.NonPublic
+      )
+    )
+    {
+      if (field.FieldType == typeof(scrPlanet))
+      {
+        return true;
+      }
+    }
+    return false;
   }
 
   public void HideStartUi(scrController controller)

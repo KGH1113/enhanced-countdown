@@ -37,6 +37,7 @@ internal sealed class FrozenStartPreparer
 
     gameWorld.EnterPlayerControl(session.Controller);
     visuals.HideStartUi(session.Controller);
+    visuals.FinishPlanetPopIn();
     scrPlayer primary = gameWorld.GetPrimaryPlayer(session.Controller);
     if (!gameWorld.HasChosenPlanet(primary))
     {
